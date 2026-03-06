@@ -184,36 +184,42 @@ func (o *DescribeOptions) Run() error {
 		return err
 	}
 
+	// Stream through resources using r.Visit() instead of r.Infos() to avoid
+	// loading all matching resources into memory before describing any of them.
+	// Each resource is described and output immediately, then can be GC'd.
 	allErrs := []error{}
-	infos, err := r.Infos()
-	if err != nil {
-		if apierrors.IsNotFound(err) && len(o.BuilderArgs) == 2 {
-			return o.DescribeMatchingResources(err, o.BuilderArgs[0], o.BuilderArgs[1])
-		}
-		allErrs = append(allErrs, err)
-	}
-
 	errs := sets.New[string]()
 	first := true
-	for _, info := range infos {
-		mapping := info.ResourceMapping()
-		describer, err := o.Describer(mapping)
-		if err != nil {
-			if errs.Has(err.Error()) {
-				continue
+	count := 0
+
+	err = r.Visit(func(info *resource.Info, visitErr error) error {
+		if visitErr != nil {
+			if apierrors.IsNotFound(visitErr) && len(o.BuilderArgs) == 2 {
+				return visitErr
 			}
-			allErrs = append(allErrs, err)
-			errs.Insert(err.Error())
-			continue
+			allErrs = append(allErrs, visitErr)
+			return nil
 		}
-		s, err := describer.Describe(info.Namespace, info.Name, *o.DescriberSettings)
-		if err != nil {
-			if errs.Has(err.Error()) {
-				continue
+		count++
+
+		mapping := info.ResourceMapping()
+		describer, descErr := o.Describer(mapping)
+		if descErr != nil {
+			if errs.Has(descErr.Error()) {
+				return nil
 			}
-			allErrs = append(allErrs, err)
-			errs.Insert(err.Error())
-			continue
+			allErrs = append(allErrs, descErr)
+			errs.Insert(descErr.Error())
+			return nil
+		}
+		s, descErr := describer.Describe(info.Namespace, info.Name, *o.DescriberSettings)
+		if descErr != nil {
+			if errs.Has(descErr.Error()) {
+				return nil
+			}
+			allErrs = append(allErrs, descErr)
+			errs.Insert(descErr.Error())
+			return nil
 		}
 		if first {
 			first = false
@@ -221,10 +227,17 @@ func (o *DescribeOptions) Run() error {
 		} else {
 			fmt.Fprintf(o.Out, "\n\n%s", s)
 		}
+		return nil
+	})
+
+	if err != nil {
+		if apierrors.IsNotFound(err) && len(o.BuilderArgs) == 2 {
+			return o.DescribeMatchingResources(err, o.BuilderArgs[0], o.BuilderArgs[1])
+		}
+		allErrs = append(allErrs, err)
 	}
 
-	if len(infos) == 0 && len(allErrs) == 0 {
-		// if we wrote no output, and had no errors, be sure we output something.
+	if count == 0 && len(allErrs) == 0 {
 		if o.AllNamespaces {
 			fmt.Fprintln(o.ErrOut, "No resources found")
 		} else {

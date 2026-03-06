@@ -243,35 +243,33 @@ func (o *EventsOptions) Run() error {
 			APIVersion: "v1",
 		},
 	}
+	// Filter events during accumulation rather than in a separate pass,
+	// so that non-matching events are never held in memory.
 	err := runtimeresource.FollowContinue(&listOptions,
 		func(options metav1.ListOptions) (runtime.Object, error) {
 			newEvents, err := e.List(ctx, options)
 			if err != nil {
 				return nil, runtimeresource.EnhanceListError(err, options, "events")
 			}
-			el.Items = append(el.Items, newEvents.Items...)
+			for i := range newEvents.Items {
+				ev := &newEvents.Items[i]
+				if !o.filteredEventType(ev.Type) {
+					continue
+				}
+				if ev.GetObjectKind().GroupVersionKind().Empty() {
+					ev.SetGroupVersionKind(schema.GroupVersionKind{
+						Version: "v1",
+						Kind:    "Event",
+					})
+				}
+				el.Items = append(el.Items, *ev)
+			}
 			return newEvents, nil
 		})
 
 	if err != nil {
 		return err
 	}
-
-	var filteredEvents []corev1.Event
-	for _, e := range el.Items {
-		if !o.filteredEventType(e.Type) {
-			continue
-		}
-		if e.GetObjectKind().GroupVersionKind().Empty() {
-			e.SetGroupVersionKind(schema.GroupVersionKind{
-				Version: "v1",
-				Kind:    "Event",
-			})
-		}
-		filteredEvents = append(filteredEvents, e)
-	}
-
-	el.Items = filteredEvents
 
 	if len(el.Items) == 0 {
 		if o.AllNamespaces {
