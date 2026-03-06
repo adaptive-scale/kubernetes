@@ -197,56 +197,145 @@ func (o TopPodOptions) RunTopPod() error {
 	if !metricsAPIAvailable {
 		return errors.New("Metrics API not available")
 	}
+
+	// When sorting or summing, we must accumulate all metrics before output.
+	// Otherwise, stream chunks to bound client memory to O(chunk_size).
+	if len(o.SortBy) > 0 || o.Sum {
+		return o.runTopPodWithAccumulation(labelSelector, fieldSelector)
+	}
+	return o.runTopPodStreaming(labelSelector, fieldSelector)
+}
+
+// runTopPodWithAccumulation fetches all metrics (in chunks) and accumulates
+// them for sorting or summing before printing.
+func (o TopPodOptions) runTopPodWithAccumulation(labelSelector labels.Selector, fieldSelector fields.Selector) error {
 	metrics, err := getMetricsFromMetricsAPI(o.MetricsClient, o.Namespace, o.ResourceName, o.AllNamespaces, labelSelector, fieldSelector)
 	if err != nil {
 		return err
 	}
 
-	// First we check why no metrics have been received.
 	if len(metrics.Items) == 0 {
-		// If the API server query is successful but all the pods are newly created,
-		// the metrics are probably not ready yet, so we return the error here in the first place.
-		err := verifyEmptyMetrics(o, labelSelector, fieldSelector)
-		if err != nil {
-			return err
-		}
-
-		// if we had no errors, be sure we output something.
-		if o.AllNamespaces {
-			fmt.Fprintln(o.ErrOut, "No resources found")
-		} else {
-			fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
-		}
+		return o.handleEmptyMetrics(labelSelector, fieldSelector)
 	}
 
 	return o.Printer.PrintPodMetrics(metrics.Items, o.PrintContainers, o.AllNamespaces, o.NoHeaders, o.SortBy, o.Sum)
 }
 
+// runTopPodStreaming fetches metrics in chunks and prints each chunk as it
+// arrives, bounding memory to O(chunk_size) instead of O(total_pods).
+func (o TopPodOptions) runTopPodStreaming(labelSelector labels.Selector, fieldSelector fields.Selector) error {
+	if o.ResourceName != "" {
+		// Single pod: no pagination needed.
+		return o.runTopPodWithAccumulation(labelSelector, fieldSelector)
+	}
+
+	ns := metav1.NamespaceAll
+	if !o.AllNamespaces {
+		ns = o.Namespace
+	}
+
+	listOpts := metav1.ListOptions{
+		LabelSelector: labelSelector.String(),
+		FieldSelector: fieldSelector.String(),
+		Limit:         cmdutil.DefaultChunkSize,
+	}
+
+	headersPrinted := false
+	totalItems := 0
+
+	for {
+		versionedMetrics, err := o.MetricsClient.MetricsV1beta1().PodMetricses(ns).List(context.TODO(), listOpts)
+		if err != nil {
+			return err
+		}
+
+		metrics := &metricsapi.PodMetricsList{}
+		if err := metricsv1beta1api.Convert_v1beta1_PodMetricsList_To_metrics_PodMetricsList(versionedMetrics, metrics, nil); err != nil {
+			return err
+		}
+
+		totalItems += len(metrics.Items)
+
+		if len(metrics.Items) > 0 {
+			noHeaders := o.NoHeaders || headersPrinted
+			if err := o.Printer.PrintPodMetrics(metrics.Items, o.PrintContainers, o.AllNamespaces, noHeaders, "", false); err != nil {
+				return err
+			}
+			headersPrinted = true
+		}
+
+		// Follow pagination.
+		if versionedMetrics.Continue == "" {
+			break
+		}
+		listOpts.Continue = versionedMetrics.Continue
+	}
+
+	if totalItems == 0 {
+		return o.handleEmptyMetrics(labelSelector, fieldSelector)
+	}
+
+	return nil
+}
+
+func (o TopPodOptions) handleEmptyMetrics(labelSelector labels.Selector, fieldSelector fields.Selector) error {
+	err := verifyEmptyMetrics(o, labelSelector, fieldSelector)
+	if err != nil {
+		return err
+	}
+	if o.AllNamespaces {
+		fmt.Fprintln(o.ErrOut, "No resources found")
+	} else {
+		fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
+	}
+	return nil
+}
+
 func getMetricsFromMetricsAPI(metricsClient metricsclientset.Interface, namespace, resourceName string, allNamespaces bool, labelSelector labels.Selector, fieldSelector fields.Selector) (*metricsapi.PodMetricsList, error) {
-	var err error
 	ns := metav1.NamespaceAll
 	if !allNamespaces {
 		ns = namespace
 	}
-	versionedMetrics := &metricsv1beta1api.PodMetricsList{}
+
 	if resourceName != "" {
 		m, err := metricsClient.MetricsV1beta1().PodMetricses(ns).Get(context.TODO(), resourceName, metav1.GetOptions{})
 		if err != nil {
 			return nil, err
 		}
-		versionedMetrics.Items = []metricsv1beta1api.PodMetrics{*m}
-	} else {
-		versionedMetrics, err = metricsClient.MetricsV1beta1().PodMetricses(ns).List(context.TODO(), metav1.ListOptions{LabelSelector: labelSelector.String(), FieldSelector: fieldSelector.String()})
+		versionedMetrics := &metricsv1beta1api.PodMetricsList{
+			Items: []metricsv1beta1api.PodMetrics{*m},
+		}
+		metrics := &metricsapi.PodMetricsList{}
+		if err := metricsv1beta1api.Convert_v1beta1_PodMetricsList_To_metrics_PodMetricsList(versionedMetrics, metrics, nil); err != nil {
+			return nil, err
+		}
+		return metrics, nil
+	}
+
+	// Fetch all metrics using pagination to reduce per-request server load.
+	allMetrics := &metricsapi.PodMetricsList{}
+	listOpts := metav1.ListOptions{
+		LabelSelector: labelSelector.String(),
+		FieldSelector: fieldSelector.String(),
+		Limit:         cmdutil.DefaultChunkSize,
+	}
+	for {
+		versionedMetrics, err := metricsClient.MetricsV1beta1().PodMetricses(ns).List(context.TODO(), listOpts)
 		if err != nil {
 			return nil, err
 		}
+		chunk := &metricsapi.PodMetricsList{}
+		if err := metricsv1beta1api.Convert_v1beta1_PodMetricsList_To_metrics_PodMetricsList(versionedMetrics, chunk, nil); err != nil {
+			return nil, err
+		}
+		allMetrics.Items = append(allMetrics.Items, chunk.Items...)
+
+		if versionedMetrics.Continue == "" {
+			break
+		}
+		listOpts.Continue = versionedMetrics.Continue
 	}
-	metrics := &metricsapi.PodMetricsList{}
-	err = metricsv1beta1api.Convert_v1beta1_PodMetricsList_To_metrics_PodMetricsList(versionedMetrics, metrics, nil)
-	if err != nil {
-		return nil, err
-	}
-	return metrics, nil
+	return allMetrics, nil
 }
 
 func verifyEmptyMetrics(o TopPodOptions, labelSelector labels.Selector, fieldSelector fields.Selector) error {

@@ -52,8 +52,19 @@ import (
 const (
 	ApplyAnnotationsFlag = "save-config"
 	DefaultErrorExitCode = 1
-	DefaultChunkSize     = 500
 )
+
+// DefaultChunkSize is the default number of items to request per LIST call.
+// It can be overridden by setting the KUBECTL_CHUNK_SIZE environment variable.
+var DefaultChunkSize int64 = 500
+
+func init() {
+	if v := os.Getenv("KUBECTL_CHUNK_SIZE"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			DefaultChunkSize = n
+		}
+	}
+}
 
 type debugError interface {
 	DebugError() (msg string, args []interface{})

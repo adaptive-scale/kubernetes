@@ -432,10 +432,32 @@ func (o *GetOptions) transformRequests(req *rest.Request) {
 		"application/json",
 	}, ","))
 
-	// if sorting, ensure we receive the full object in order to introspect its fields via jsonpath
+	// Request the minimum includeObject level needed to reduce response payload.
 	if len(o.SortBy) > 0 {
+		// Sorting requires the full object to evaluate jsonpath expressions.
 		req.Param("includeObject", "Object")
+	} else if o.AllNamespaces || o.hasLabelColumnsRequested() {
+		// Namespace and label columns are populated from object metadata.
+		req.Param("includeObject", "Metadata")
+	} else {
+		// Table cells are self-contained; no embedded object data needed.
+		req.Param("includeObject", "None")
 	}
+}
+
+// hasLabelColumnsRequested returns true if the user requested label-based output
+// columns via --show-labels or -L, which require object metadata to be present
+// in the Table response.
+func (o *GetOptions) hasLabelColumnsRequested() bool {
+	if f := o.PrintFlags.HumanReadableFlags; f != nil {
+		if f.ShowLabels != nil && *f.ShowLabels {
+			return true
+		}
+		if f.ColumnLabels != nil && len(*f.ColumnLabels) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Run performs the get operation.
@@ -452,13 +474,6 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 		return o.watch(f, args)
 	}
 
-	chunkSize := o.ChunkSize
-	if len(o.SortBy) > 0 {
-		// TODO(juanvallejo): in the future, we could have the client use chunking
-		// to gather all results, then sort them all at the end to reduce server load.
-		chunkSize = 0
-	}
-
 	r := f.NewBuilder().
 		Unstructured().
 		NamespaceParam(o.Namespace).DefaultNamespace().AllNamespaces(o.AllNamespaces).
@@ -466,7 +481,7 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 		LabelSelectorParam(o.LabelSelector).
 		FieldSelectorParam(o.FieldSelector).
 		Subresource(o.Subresource).
-		RequestChunksOf(chunkSize).
+		RequestChunksOf(o.ChunkSize).
 		ResourceTypeOrNameArgs(true, args...).
 		ContinueOnError().
 		Latest().
@@ -485,6 +500,91 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 		return o.printGeneric(r)
 	}
 
+	// When sorting is not requested and only a single resource type is queried,
+	// use streaming mode to print each item as it arrives from the server.
+	// This bounds memory usage to O(chunk_size) rather than O(total_items).
+	//
+	// Streaming is not used when multiple resource types are requested because
+	// the kind prefix (e.g., "pod/foo") requires knowing all GVKs upfront.
+	if len(o.SortBy) == 0 && !mayRequestMultipleTypes(args) {
+		return o.printStreaming(r)
+	}
+	return o.printWithAccumulation(r)
+}
+
+// printStreaming prints human-readable output by streaming items through the
+// visitor pattern. Each item is printed as it arrives and can be garbage
+// collected before the next chunk is fetched, bounding memory to O(chunk_size).
+func (o *GetOptions) printStreaming(r *resource.Result) error {
+	allErrs := []error{}
+	errs := sets.New[string]()
+
+	var printer printers.ResourcePrinter
+	var lastMapping *meta.RESTMapping
+
+	trackingWriter := &trackingWriterWrapper{Delegate: o.Out}
+	separatorWriter := &separatorWriterWrapper{Delegate: trackingWriter}
+
+	w := printers.GetNewTabWriter(separatorWriter)
+	allResourcesNamespaced := !o.AllNamespaces
+
+	err := r.Visit(func(info *resource.Info, visitErr error) error {
+		if visitErr != nil {
+			allErrs = append(allErrs, visitErr)
+			return nil
+		}
+
+		mapping := info.Mapping
+		allResourcesNamespaced = allResourcesNamespaced && info.Namespaced()
+		printWithNamespace := o.AllNamespaces
+
+		if mapping != nil && mapping.Scope.Name() == meta.RESTScopeNameRoot {
+			printWithNamespace = false
+		}
+
+		if shouldGetNewPrinterForMapping(printer, lastMapping, mapping) {
+			w.Flush()
+			w.SetRememberedWidths(nil)
+
+			if lastMapping != nil && !o.NoHeaders && trackingWriter.Written > 0 {
+				separatorWriter.SetReady(true)
+			}
+
+			var err error
+			printer, err = o.ToPrinter(mapping, nil, printWithNamespace, false)
+			if err != nil {
+				if !errs.Has(err.Error()) {
+					errs.Insert(err.Error())
+					allErrs = append(allErrs, err)
+				}
+				return nil
+			}
+
+			lastMapping = mapping
+		}
+
+		return printer.PrintObj(info.Object, w)
+	})
+
+	w.Flush()
+	if err != nil {
+		allErrs = append(allErrs, err)
+	}
+	if trackingWriter.Written == 0 && !o.IgnoreNotFound && len(allErrs) == 0 {
+		if allResourcesNamespaced {
+			fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
+		} else {
+			fmt.Fprintln(o.ErrOut, "No resources found")
+		}
+	}
+	return utilerrors.NewAggregate(allErrs)
+}
+
+// printWithAccumulation accumulates all items in memory before printing.
+// This path is used when --sort-by is specified (sorting requires all items)
+// or when multiple resource types are requested (kind prefix detection requires
+// knowing all GVKs upfront).
+func (o *GetOptions) printWithAccumulation(r *resource.Result) error {
 	allErrs := []error{}
 	errs := sets.New[string]()
 	infos, err := r.Infos()
@@ -510,23 +610,19 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 	var printer printers.ResourcePrinter
 	var lastMapping *meta.RESTMapping
 
-	// track if we write any output
 	trackingWriter := &trackingWriterWrapper{Delegate: o.Out}
-	// output an empty line separating output
 	separatorWriter := &separatorWriterWrapper{Delegate: trackingWriter}
 
 	w := printers.GetNewTabWriter(separatorWriter)
 	allResourcesNamespaced := !o.AllNamespaces
 	for ix := range objs {
-		var mapping *meta.RESTMapping
 		var info *resource.Info
 		if positioner != nil {
 			info = infos[positioner.OriginalPosition(ix)]
-			mapping = info.Mapping
 		} else {
 			info = infos[ix]
-			mapping = info.Mapping
 		}
+		mapping := info.Mapping
 
 		allResourcesNamespaced = allResourcesNamespaced && info.Namespaced()
 		printWithNamespace := o.AllNamespaces
@@ -539,11 +635,6 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 			w.Flush()
 			w.SetRememberedWidths(nil)
 
-			// add linebreaks between resource groups (if there is more than one)
-			// when it satisfies all following 3 conditions:
-			// 1) it's not the first resource group
-			// 2) it has row header
-			// 3) we've written output since the last time we started a new set of headers
 			if lastMapping != nil && !o.NoHeaders && trackingWriter.Written > 0 {
 				separatorWriter.SetReady(true)
 			}
@@ -564,7 +655,6 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 	}
 	w.Flush()
 	if trackingWriter.Written == 0 && !o.IgnoreNotFound && len(allErrs) == 0 {
-		// if we wrote no output, and had no errors, and are not ignoring NotFound, be sure we output something
 		if allResourcesNamespaced {
 			fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
 		} else {
@@ -572,6 +662,28 @@ func (o *GetOptions) Run(f cmdutil.Factory, args []string) error {
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
+}
+
+// mayRequestMultipleTypes returns true if the args suggest that multiple
+// resource types might be returned. This is used to decide whether to use
+// the streaming print path (which cannot determine printWithKind upfront).
+func mayRequestMultipleTypes(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// "pods,services" — comma-separated types in first arg
+	if strings.Contains(args[0], ",") {
+		return true
+	}
+	// "pods/foo services/bar" — multiple type/name pairs
+	if len(args) >= 2 {
+		for _, a := range args {
+			if strings.Contains(a, "/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type trackingWriterWrapper struct {

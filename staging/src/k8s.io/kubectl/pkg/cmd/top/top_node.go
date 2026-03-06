@@ -183,13 +183,21 @@ func (o TopNodeOptions) RunTopNode() error {
 		}
 		nodes = append(nodes, *node)
 	} else {
-		nodeList, err := o.NodeClient.Nodes().List(context.TODO(), metav1.ListOptions{
+		listOpts := metav1.ListOptions{
 			LabelSelector: selector.String(),
-		})
-		if err != nil {
-			return err
+			Limit:         cmdutil.DefaultChunkSize,
 		}
-		nodes = append(nodes, nodeList.Items...)
+		for {
+			nodeList, err := o.NodeClient.Nodes().List(context.TODO(), listOpts)
+			if err != nil {
+				return err
+			}
+			nodes = append(nodes, nodeList.Items...)
+			if nodeList.Continue == "" {
+				break
+			}
+			listOpts.Continue = nodeList.Continue
+		}
 	}
 
 	availableResources := make(map[string]v1.ResourceList)
@@ -214,26 +222,44 @@ func (o TopNodeOptions) RunTopNode() error {
 }
 
 func getNodeMetricsFromMetricsAPI(metricsClient metricsclientset.Interface, resourceName string, selector labels.Selector) (*metricsapi.NodeMetricsList, error) {
-	var err error
-	versionedMetrics := &metricsV1beta1api.NodeMetricsList{}
-	mc := metricsClient.MetricsV1beta1()
-	nm := mc.NodeMetricses()
+	nm := metricsClient.MetricsV1beta1().NodeMetricses()
+
 	if resourceName != "" {
 		m, err := nm.Get(context.TODO(), resourceName, metav1.GetOptions{})
 		if err != nil {
 			return nil, err
 		}
-		versionedMetrics.Items = []metricsV1beta1api.NodeMetrics{*m}
-	} else {
-		versionedMetrics, err = nm.List(context.TODO(), metav1.ListOptions{LabelSelector: selector.String()})
+		versionedMetrics := &metricsV1beta1api.NodeMetricsList{
+			Items: []metricsV1beta1api.NodeMetrics{*m},
+		}
+		metrics := &metricsapi.NodeMetricsList{}
+		if err := metricsV1beta1api.Convert_v1beta1_NodeMetricsList_To_metrics_NodeMetricsList(versionedMetrics, metrics, nil); err != nil {
+			return nil, err
+		}
+		return metrics, nil
+	}
+
+	// Fetch all node metrics using pagination.
+	allMetrics := &metricsapi.NodeMetricsList{}
+	listOpts := metav1.ListOptions{
+		LabelSelector: selector.String(),
+		Limit:         cmdutil.DefaultChunkSize,
+	}
+	for {
+		versionedMetrics, err := nm.List(context.TODO(), listOpts)
 		if err != nil {
 			return nil, err
 		}
+		chunk := &metricsapi.NodeMetricsList{}
+		if err := metricsV1beta1api.Convert_v1beta1_NodeMetricsList_To_metrics_NodeMetricsList(versionedMetrics, chunk, nil); err != nil {
+			return nil, err
+		}
+		allMetrics.Items = append(allMetrics.Items, chunk.Items...)
+
+		if versionedMetrics.Continue == "" {
+			break
+		}
+		listOpts.Continue = versionedMetrics.Continue
 	}
-	metrics := &metricsapi.NodeMetricsList{}
-	err = metricsV1beta1api.Convert_v1beta1_NodeMetricsList_To_metrics_NodeMetricsList(versionedMetrics, metrics, nil)
-	if err != nil {
-		return nil, err
-	}
-	return metrics, nil
+	return allMetrics, nil
 }
